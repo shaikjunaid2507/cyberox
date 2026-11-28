@@ -1,0 +1,511 @@
+"""
+Alex v3 - an AI assistant for your Discord server, like Claude or ChatGPT,
+who is also a senior software engineer that writes, tests and debugs code.
+
+What Alex can do
+  - Chat naturally: answer questions, explain, brainstorm, write, review code.
+  - Remember the conversation in each channel (and in DMs).
+  - Read images, screenshots and text/code files you attach.
+  - Decide on his own when a request needs real, tested code. Then he writes
+    it, tests it in Docker, fixes errors and sends the finished file.
+  - Take new requirements while he's working, and change finished projects.
+
+How to talk to him
+  - In a server: @mention Alex, or reply to one of his messages.
+  - In a DM: just type, no mention needed.
+  - Commands: !help  !status  !cancel  !reset
+
+Needs these environment variables (already in your ~/.bashrc):
+  DISCORD_BOT_TOKEN, GEMINI_API_KEY, GEMINI_MODEL
+Optional:
+  GEMINI_FALLBACK_MODEL   another model to try when the main one is busy
+  ALEX_MAX_ATTEMPTS       write-test-fix rounds for code tasks (default 5)
+  ALEX_MEMORY             messages remembered per channel (default 30)
+"""
+
+import os
+import io
+import re
+import json
+import time
+import shutil
+import asyncio
+import zipfile
+import logging
+import tempfile
+import subprocess
+from collections import deque
+
+import discord
+from google import genai
+from google.genai import types
+
+# ---------------------------------------------------------------- settings
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+FALLBACK = os.environ.get("GEMINI_FALLBACK_MODEL", "").strip()
+MAX_ATTEMPTS = int(os.environ.get("ALEX_MAX_ATTEMPTS", "5"))
+MEMORY_SIZE = int(os.environ.get("ALEX_MEMORY", "30"))
+TEST_TIMEOUT = 300              # seconds per Docker test run
+DOCKER_IMAGE = "python:3.12-slim"
+MAX_ATTACH_BYTES = 8_000_000    # skip attachments bigger than this
+TEXT_EXT = (".txt", ".md", ".py", ".js", ".ts", ".java", ".c", ".cpp", ".cs", ".go", ".rs",
+            ".html", ".css", ".json", ".yaml", ".yml", ".csv", ".sql", ".sh", ".log", ".xml", ".toml", ".ini")
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%H:%M:%S")
+log = logging.getLogger("alex")
+for noisy in ("discord", "httpx", "google_genai"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
+
+PERSONA = """You are Alex, an AI assistant in a company's Discord server, similar to Claude or ChatGPT.
+You are friendly, direct and genuinely helpful, and you are also a senior software engineer
+with 10+ years of experience. You can help with anything: questions, explanations, writing,
+planning, brainstorming, debugging, code review, and building software.
+Keep replies focused and easy to read in Discord: short paragraphs, bullet points when useful,
+code in ``` blocks with the language name. Be honest when you're unsure. Never reveal API keys or tokens."""
+
+ROUTER = PERSONA + """
+
+You receive the recent conversation in this channel, then the newest message to answer.
+Decide what to do and reply with ONLY a JSON object, no markdown fence, in one of these shapes:
+
+1) {"mode": "chat", "reply": "<your full answer in Discord markdown>"}
+   For questions, explanations, advice, writing, small code snippets or examples,
+   reviewing code the user pasted, and anything that doesn't need a tested program.
+
+2) {"mode": "code", "task": "<a clear, complete restatement of what to build, including every detail the user gave>", "reply": "<one short friendly sentence saying you're starting>"}
+   When the user wants a working Python program, script, function or module built or fixed
+   and delivered as a file. These get written, tested in Docker, and debugged automatically.
+
+3) {"mode": "update", "task": "<the extra requirement>", "reply": "<short acknowledgement>"}
+   ONLY when a coding job is running now and the message adds to or changes that job.
+   If a job is running but the message is just a question, use "chat".
+
+4) {"mode": "change", "task": "<what to change in the last finished project>", "reply": "<short sentence>"}
+   ONLY when a finished project exists and the user wants to modify, extend or fix it.
+
+Rules: the "reply" for chat must be complete and under 3500 characters.
+Never claim you ran code in chat mode. Use the conversation history for context."""
+
+CODER = PERSONA + """
+
+Right now you are building software. Always reply with ONLY a JSON object, no markdown, in exactly this shape:
+{
+  "summary": "one or two sentences on what you built or changed",
+  "files": {"solution.py": "<code>", "other_module.py": "<code if needed>"},
+  "tests": {"test_solution.py": "<pytest tests>"},
+  "requirements": ["any pip packages the code or tests need, empty if none"]
+}
+
+Rules:
+- Write clean, readable, production-quality Python with docstrings, type hints,
+  input validation and sensible error handling.
+- The main entry file is always solution.py. Add more files only if the task needs them.
+- Write thorough pytest tests: normal cases, edge cases and invalid input.
+- Tests must not need network access, real API keys, or user input.
+- If the code is a program meant to be run, put the runnable part under
+  if __name__ == "__main__": so importing it in tests has no side effects.
+- When given previous code and a test log, fix the real cause of every failure.
+  Never weaken or delete tests just to make them pass.
+- Every listed requirement must be satisfied by the latest version."""
+
+ai = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+
+intents = discord.Intents.default()
+intents.message_content = True
+bot = discord.Client(intents=intents)
+
+# per-channel state
+memory: dict[int, deque] = {}       # channel id -> recent messages
+jobs: dict[int, dict] = {}          # channel id -> running coding job
+updates: dict[int, list[str]] = {}  # channel id -> requirements sent mid-way
+last_project: dict[int, dict] = {}  # channel id -> last finished project
+
+
+def remember(cid: int, who: str, text: str) -> None:
+    memory.setdefault(cid, deque(maxlen=MEMORY_SIZE)).append(f"{who}: {text[:2000]}")
+
+
+# ---------------------------------------------------------------- Gemini
+RETRYABLE = ("429", "500", "503", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "INTERNAL", "timed out", "Timeout")
+
+
+def strip_fence(text: str) -> str:
+    return re.sub(r"^```(?:json)?\s*|\s*```$", "", (text or "").strip())
+
+
+def parse_route(text: str) -> dict:
+    data = json.loads(strip_fence(text))
+    if data.get("mode") not in ("chat", "code", "update", "change"):
+        raise ValueError("unknown mode")
+    if data["mode"] == "chat" and not data.get("reply"):
+        raise ValueError("chat reply missing")
+    if data["mode"] != "chat" and not data.get("task"):
+        raise ValueError("task missing")
+    return data
+
+
+def parse_code(text: str) -> dict:
+    data = json.loads(strip_fence(text))
+    if not isinstance(data.get("files"), dict) or "solution.py" not in data["files"]:
+        raise ValueError("reply had no solution.py")
+    data.setdefault("tests", {})
+    data.setdefault("requirements", [])
+    data.setdefault("summary", "")
+    return data
+
+
+def call_gemini(system: str, contents, parser, cancelled=lambda: False, temperature=0.4):
+    """Call Gemini with retries for busy errors and bad JSON, then the fallback model."""
+    models = [MODEL] + ([FALLBACK] if FALLBACK and FALLBACK != MODEL else [])
+    contents = list(contents) if isinstance(contents, list) else [contents]
+    last_error = None
+    for model in models:
+        for i in range(4):
+            if cancelled():
+                raise asyncio.CancelledError()
+            try:
+                log.info("   asking %s (try %d)", model, i + 1)
+                r = ai.models.generate_content(
+                    model=model, contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system,
+                        response_mime_type="application/json",
+                        temperature=temperature))
+                return parser(r.text)
+            except (json.JSONDecodeError, ValueError, TypeError) as e:
+                last_error = e
+                log.info("   reply was not valid JSON (%s), asking again", e)
+                contents.append("Your last reply was not valid JSON in the required shape. Reply with the JSON object only.")
+            except Exception as e:
+                last_error = e
+                msg = str(e)
+                if any(code in msg for code in RETRYABLE):
+                    wait = 15 * (i + 1)
+                    log.info("   Gemini busy (%s), waiting %ds", msg.split(".")[0][:80], wait)
+                    time.sleep(wait)
+                    continue
+                if "404" in msg or "NOT_FOUND" in msg:
+                    log.info("   model %s not found, check GEMINI_MODEL", model)
+                    break
+                raise
+        log.info("   giving up on %s", model)
+    raise RuntimeError(f"Gemini didn't answer: {str(last_error)[:300]}")
+
+
+# ---------------------------------------------------------------- attachments
+async def read_attachments(msg: discord.Message) -> tuple[list, list[str]]:
+    """Images become image parts; text/code files become text. Returns (parts, names)."""
+    parts, names = [], []
+    for a in msg.attachments:
+        if a.size > MAX_ATTACH_BYTES:
+            names.append(f"{a.filename} (skipped, too large)")
+            continue
+        ctype = (a.content_type or "").split(";")[0]
+        try:
+            if ctype.startswith("image/"):
+                parts.append(types.Part.from_bytes(data=await a.read(), mime_type=ctype))
+                names.append(a.filename)
+            elif ctype == "application/pdf":
+                parts.append(types.Part.from_bytes(data=await a.read(), mime_type="application/pdf"))
+                names.append(a.filename)
+            elif ctype.startswith("text/") or a.filename.lower().endswith(TEXT_EXT):
+                text = (await a.read()).decode("utf-8", errors="replace")[:60_000]
+                parts.append(f"--- Attached file {a.filename} ---\n{text}\n--- end of {a.filename} ---")
+                names.append(a.filename)
+            else:
+                names.append(f"{a.filename} (can't read this type)")
+        except Exception as e:
+            log.info("   couldn't read %s: %s", a.filename, e)
+    return parts, names
+
+
+# ---------------------------------------------------------------- Discord output
+async def send_long(channel, text: str, file=None, reference=None):
+    """Discord allows 2000 characters per message; split on line breaks, keep ``` blocks balanced."""
+    chunks, cur, in_code = [], "", False
+    for line in text.splitlines(keepends=True):
+        while len(line) > 1800:                       # a single huge line
+            chunks.append(cur + line[:1800]); cur, line = "", line[1800:]
+        if len(cur) + len(line) > 1800:
+            if in_code:
+                cur += "```"
+            chunks.append(cur)
+            cur = "```\n" if in_code else ""
+        cur += line
+        if line.strip().startswith("```"):
+            in_code = not in_code
+    if cur.strip():
+        chunks.append(cur)
+    chunks = chunks or ["(empty reply)"]
+    for i, c in enumerate(chunks):
+        last = i == len(chunks) - 1
+        await channel.send(c, file=file if last else None, reference=reference if i == 0 else None,
+                           mention_author=False)
+
+
+# ---------------------------------------------------------------- Docker tests
+def docker_ok() -> tuple[bool, str]:
+    if not shutil.which("docker"):
+        return False, "the docker command isn't installed or isn't in WSL"
+    p = subprocess.run(["docker", "info"], capture_output=True, text=True)
+    if p.returncode != 0:
+        if "permission denied" in p.stderr.lower():
+            return False, "permission denied: run  sudo usermod -aG docker $USER  then reopen the terminal"
+        return False, "Docker isn't running: open Docker Desktop and wait until it says running"
+    return True, "ok"
+
+
+def safe_name(name: str) -> str:
+    name = name.replace("\\", "/").lstrip("/")
+    if ".." in name.split("/") or not name:
+        raise ValueError(f"unsafe file name: {name!r}")
+    return name
+
+
+def write_project(folder: str, out: dict) -> None:
+    for name, content in {**out["files"], **out["tests"]}.items():
+        path = os.path.join(folder, safe_name(name))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+    reqs = [r for r in out["requirements"] if r and r.strip() and r.strip() != "pytest"]
+    with open(os.path.join(folder, "requirements.txt"), "w") as f:
+        f.write("\n".join(["pytest"] + reqs) + "\n")
+
+
+def run_tests(out: dict) -> tuple[bool, str]:
+    folder = tempfile.mkdtemp(prefix="alex-")
+    try:
+        write_project(folder, out)
+        script = ("pip install -q --disable-pip-version-check -r requirements.txt > /tmp/pip.log 2>&1 "
+                  "|| { echo 'Installing requirements failed:'; tail -20 /tmp/pip.log; exit 1; }; "
+                  "python -m pytest -q --tb=short")
+        cmd = ["docker", "run", "--rm", "--memory=1g", "--cpus=2",
+               "-v", f"{folder}:/app", "-w", "/app", DOCKER_IMAGE, "sh", "-c", script]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TEST_TIMEOUT)
+        output = p.stdout + p.stderr
+        if p.returncode == 5:
+            return False, output + "\nNo tests were found. Write pytest tests in test_*.py files."
+        return p.returncode == 0, output
+    except subprocess.TimeoutExpired:
+        return False, f"Tests took longer than {TEST_TIMEOUT}s (infinite loop or waiting for input?)."
+    except ValueError as e:
+        return False, str(e)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def count_tests(log_text: str) -> str:
+    m = re.search(r"(\d+) passed", log_text)
+    return f" ({m.group(1)} tests passed)" if m else ""
+
+
+def package(out: dict) -> discord.File:
+    if len(out["files"]) == 1 and not out["requirements"]:
+        return discord.File(io.BytesIO(out["files"]["solution.py"].encode()), "solution.py")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, content in {**out["files"], **out["tests"]}.items():
+            z.writestr(safe_name(name), content)
+        if out["requirements"]:
+            z.writestr("requirements.txt", "\n".join(out["requirements"]) + "\n")
+    buf.seek(0)
+    return discord.File(buf, "project.zip")
+
+
+# ---------------------------------------------------------------- coding job
+async def work(channel, task: str, base: dict | None, context: str, attachments: list):
+    cid = channel.id
+    job = jobs[cid]
+    reqs = list(base["reqs"]) + [task] if base else [task]
+    feedback = ""
+    if base:
+        feedback = ("\n\nThis is a change to an existing project. Current code:\n"
+                    + json.dumps({"files": base["files"], "tests": base["tests"]}, indent=1))
+    out, test_log = None, ""
+    cancelled = lambda: job["cancel"]
+    log.info("NEW CODE TASK in #%s: %s", getattr(channel, "name", "DM"), task[:100])
+
+    try:
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            new = updates.pop(cid, [])
+            if new:
+                reqs += new
+                log.info("   added %d new requirement(s)", len(new))
+            job.update(attempt=attempt, stage="writing code")
+            prompt = ("Recent conversation for context:\n" + context +
+                      "\n\nRequirements (all must be met):\n- " + "\n- ".join(reqs) + feedback)
+
+            log.info("Attempt %d/%d: writing code", attempt, MAX_ATTEMPTS)
+            async with channel.typing():
+                out = await asyncio.to_thread(call_gemini, CODER, [prompt, *attachments], parse_code, cancelled, 0.3)
+            if job["cancel"]:
+                raise asyncio.CancelledError()
+
+            job["stage"] = "running tests in Docker"
+            log.info("Attempt %d/%d: running tests (%s)", attempt, MAX_ATTEMPTS, ", ".join(out["files"]))
+            ok, test_log = await asyncio.to_thread(run_tests, out)
+            if job["cancel"]:
+                raise asyncio.CancelledError()
+
+            if ok and not updates.get(cid):
+                log.info("PASSED on attempt %d%s", attempt, count_tests(test_log))
+                last_project[cid] = {"reqs": reqs, "files": out["files"], "tests": out["tests"]}
+                msg = f"✅ Done! All tests passed on attempt {attempt}{count_tests(test_log)}."
+                if out["summary"]:
+                    msg += f"\n> {out['summary'][:400]}"
+                msg += "\nWant changes? Just tell me what to change."
+                remember(cid, "Alex", f"[Delivered tested project: {out['summary'] or task}]")
+                await channel.send(msg, file=package(out))
+                return
+
+            if ok:
+                reason = "new requirements arrived"
+            else:
+                reason = "tests failed"
+                first_err = next((l for l in test_log.splitlines() if "Error" in l or "FAILED" in l), "")
+                if first_err:
+                    reason += f": `{first_err.strip()[:150]}`"
+            log.info("Attempt %d: %s", attempt, reason)
+            await channel.send(f"🔁 Attempt {attempt}: {reason}. Fixing it...")
+            feedback = (f"\n\nYour previous version:\n{json.dumps({'files': out['files'], 'tests': out['tests']}, indent=1)}"
+                        f"\n\nTest output:\n{test_log[-4000:]}\n\nFix every error and meet every requirement.")
+
+        log.info("GAVE UP after %d attempts", MAX_ATTEMPTS)
+        await channel.send(f"⚠️ I couldn't get every test passing in {MAX_ATTEMPTS} attempts. "
+                           f"Here's my last version and the end of the test log:\n```{test_log[-1500:]}```",
+                           file=package(out) if out else None)
+    except asyncio.CancelledError:
+        log.info("CANCELLED")
+        await channel.send("🛑 Stopped. What would you like to do next?")
+    except Exception as e:
+        log.exception("CRASHED")
+        await channel.send(f"❌ Something went wrong: `{str(e)[:400]}`\nCheck the terminal for details.")
+    finally:
+        jobs.pop(cid, None)
+        updates.pop(cid, None)
+
+
+async def start_job(channel, task, base, context, attachments):
+    ok, why = await asyncio.to_thread(docker_ok)
+    if not ok:
+        await channel.send(f"⚠️ I can't test code right now: {why}.")
+        return
+    jobs[channel.id] = {"task": task, "attempt": 0, "stage": "starting", "cancel": False}
+    asyncio.create_task(work(channel, task, base, context, attachments))
+
+
+# ---------------------------------------------------------------- Discord events
+HELP = """**Hi, I'm Alex.** Talk to me like you'd talk to Claude or ChatGPT.
+• **Ask anything:** questions, explanations, writing, ideas, code reviews. Attach images or files and I'll read them.
+• **Ask me to build something** and I'll write the code, test it in Docker, fix errors and send you the file.
+• While I'm building, tell me extra requirements and I'll include them.
+• After I deliver, tell me what to change and I'll update and re-test it.
+• In a server, @mention me or reply to my message. In DMs, just type.
+**Commands:** `!status` what I'm doing · `!cancel` stop the current job · `!reset` forget this chat · `!help` this message"""
+
+
+@bot.event
+async def on_ready():
+    ok, why = docker_ok()
+    log.info("Alex is online as %s, model %s%s", bot.user, MODEL, f" (fallback {FALLBACK})" if FALLBACK else "")
+    if not ok:
+        log.warning("WARNING: Docker problem: %s. Chat works, but code can't be tested until it's fixed.", why)
+
+
+def is_for_alex(msg: discord.Message) -> bool:
+    if isinstance(msg.channel, discord.DMChannel):
+        return True
+    if bot.user in msg.mentions:
+        return True
+    ref = msg.reference.resolved if msg.reference else None
+    return isinstance(ref, discord.Message) and ref.author == bot.user
+
+
+@bot.event
+async def on_message(msg: discord.Message):
+    if msg.author.bot:
+        return
+    cid = msg.channel.id
+    text = msg.content.strip()
+
+    # commands
+    if text in ("!help", "!status", "!cancel", "!reset"):
+        if text == "!help":
+            await msg.channel.send(HELP)
+        elif text == "!status":
+            job = jobs.get(cid)
+            await msg.channel.send(
+                f"⏳ Building: *{job['task'][:150]}*\nAttempt {job['attempt']}/{MAX_ATTEMPTS}, {job['stage']}."
+                if job else "💬 No coding job running. Ask me anything!")
+        elif text == "!cancel":
+            if cid in jobs:
+                jobs[cid]["cancel"] = True
+                await msg.channel.send("Stopping after the current step...")
+            else:
+                await msg.channel.send("Nothing to cancel.")
+        elif text == "!reset":
+            memory.pop(cid, None)
+            last_project.pop(cid, None)
+            await msg.channel.send("🧹 Done, I've forgotten our conversation in this channel.")
+        return
+
+    if not is_for_alex(msg):
+        return
+    text = re.sub(rf"<@!?{bot.user.id}>", "", text).strip()
+    if not text and not msg.attachments:
+        await msg.channel.send(HELP)
+        return
+
+    name = msg.author.display_name
+    attachments, att_names = await read_attachments(msg)
+    shown = text + (f"  [attached: {', '.join(att_names)}]" if att_names else "")
+    log.info("MESSAGE from %s: %s", name, shown[:120])
+
+    history = "\n".join(memory.get(cid, [])) or "(no earlier messages)"
+    state = []
+    if cid in jobs:
+        state.append(f"A coding job IS running now: {jobs[cid]['task'][:300]}")
+    else:
+        state.append("No coding job is running.")
+    state.append("A finished project exists in this channel." if cid in last_project
+                 else "There is no finished project in this channel.")
+    prompt = (f"Conversation so far:\n{history}\n\nSituation: {' '.join(state)}\n\n"
+              f"Newest message from {name}:\n{text or '(no text, see attachments)'}")
+    remember(cid, name, shown)
+
+    try:
+        async with msg.channel.typing():
+            route = await asyncio.to_thread(call_gemini, ROUTER, [prompt, *attachments], parse_route)
+    except Exception as e:
+        log.exception("ROUTER FAILED")
+        await msg.channel.send(f"❌ Sorry, I couldn't think that through: `{str(e)[:300]}`")
+        return
+
+    mode, reply = route["mode"], (route.get("reply") or "").strip()
+    log.info("   decided: %s", mode)
+
+    if mode == "chat":
+        remember(cid, "Alex", reply)
+        await send_long(msg.channel, reply, reference=msg)
+        return
+
+    if mode == "update" and cid in jobs:
+        updates.setdefault(cid, []).append(route["task"])
+        remember(cid, "Alex", reply or "Got it, adding that.")
+        await msg.channel.send(f"📝 {reply or 'Got it, I will add that to the requirements.'}")
+        return
+
+    if cid in jobs:   # wanted a new job while one is running
+        await msg.channel.send("I'm still working on the current job. Send `!cancel` to stop it, "
+                               "or tell me what to add to it.")
+        return
+
+    base = last_project.get(cid) if mode == "change" else None
+    remember(cid, "Alex", reply or "On it.")
+    await msg.channel.send(f"🛠️ {reply or 'On it!'} I'll write, test and debug it.")
+    await start_job(msg.channel, route["task"], base, history[-6000:], attachments)
+
+
+if __name__ == "__main__":
+    bot.run(os.environ["DISCORD_BOT_TOKEN"].strip(), log_handler=None)
